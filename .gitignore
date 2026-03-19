@@ -1,0 +1,21 @@
+# env
+.env
+**/.env
+
+# oauth / tokens
+backend/token.json
+backend/credentials.json
+backend/client_secret_*.json
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# node
+node_modules/
+
+# runtime
+backend/runtime/*.json
+!backend/runtime/.gitkeep
