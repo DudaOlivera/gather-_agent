@@ -1,47 +1,51 @@
 import fs from "fs";
 import dotenv from "dotenv";
+import path from "path";
+import { fileURLToPath } from "url";
 import { Game } from "@gathertown/gather-game-client";
 
 dotenv.config();
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 const SPACE_ID = process.env.GATHER_SPACE_ID;
 const API_KEY = process.env.GATHER_API_KEY;
-const MAP_ID = process.env.GATHER_MAP_ID;
+const MAP_ID = process.env.GATHER_MAP_ID; // Office Main
 const BOT_NAME = process.env.BOT_NAME || "Agente IA";
-const STATE_FILE = process.env.STATE_FILE || "../backend/runtime/state.json";
+const STATE_FILE = path.resolve(
+  __dirname,
+  process.env.STATE_FILE || "../backend/runtime/state.json"
+);
 
 const game = new Game(
   SPACE_ID,
-  () => Promise.resolve({ apiKey: API_KEY }),
+  () => Promise.resolve({ apiKey: API_KEY })
 );
 
-// posição da "mesa" / descanso
-const HOME = { x: 24, y: 14 };
+// ======================================
+// POSIÇÕES
+// ======================================
 
-// área onde ela pode circular quando estiver trabalhando
+// cadeira (onde ela começa e termina)
+const SEAT = { x: 30, y: 22 };
+
+// rota de movimentação dentro da sala
 const WORK_ROUTE = [
-  { x: 23, y: 14 },
-  { x: 24, y: 14 },
-  { x: 25, y: 14 },
+  { x: 29, y: 23 },
+  { x: 30, y: 23 },
+  { x: 31, y: 23 },
 
-  { x: 25, y: 13 },
-  { x: 25, y: 12 },
-
-  { x: 24, y: 12 },
-  { x: 23, y: 12 },
-
-  { x: 23, y: 13 },
-
-  { x: 24, y: 13 },
-
-  { x: 24, y: 15 },
-  { x: 23, y: 15 },
-  { x: 25, y: 15 },
+  { x: 31, y: 24 },
+  { x: 30, y: 24 },
+  { x: 29, y: 24 },
 ];
 
 let currentStatus = "idle";
+let currentDetail = "";
 let npcEntered = false;
 let routeIndex = 0;
+let monitorInterval = null;
 
 function readState() {
   try {
@@ -53,112 +57,125 @@ function readState() {
   }
 }
 
+// ================= VISUAL =================
+
+function getStatusText(status, detail = "") {
+  const base =
+    status === "working"
+      ? "🤖 Lendo emails..."
+      : status === "sending"
+      ? "📤 Enviando WhatsApp..."
+      : status === "error"
+      ? "❌ Erro"
+      : "✅ Aguardando";
+
+  return detail ? `${base} ${detail}` : base;
+}
+
+function getDisplayName(status) {
+  if (status === "working") return "Agente IA - trabalhando";
+  if (status === "sending") return "Agente IA - enviando";
+  if (status === "error") return "Agente IA - erro";
+  return BOT_NAME;
+}
+
 function setBotVisual(status, detail = "") {
   try {
-    const statusText =
-      status === "working"
-        ? `🤖 Lendo emails...`
-        : status === "sending"
-        ? `📤 Enviando WhatsApp...`
-        : status === "error"
-        ? `❌ Erro`
-        : `✅ Aguardando`;
+    const displayName = getDisplayName(status);
+    const statusText = getStatusText(status, detail);
 
-    const displayName =
-      status === "working"
-        ? "Agente IA - trabalhando"
-        : status === "sending"
-        ? "Agente IA - enviando"
-        : status === "error"
-        ? "Agente IA - erro"
-        : BOT_NAME;
+    game.setName?.(displayName);
+    game.setTextStatus?.(statusText);
 
-    // nome visível do NPC
-    if (typeof game.setName === "function") {
-      game.setName(displayName);
-    }
-
-    // texto/status, se a SDK suportar
-    if (typeof game.setTextStatus === "function") {
-      game.setTextStatus(detail ? `${statusText} ${detail}` : statusText);
-    }
-
-    console.log("Visual atualizado:", displayName, "-", statusText, "-", detail);
+    console.log("Visual:", displayName, "-", statusText);
   } catch (error) {
-    console.log("Não consegui atualizar visual:", error.message);
+    console.log("Erro visual:", error.message);
   }
 }
 
-function goHome() {
+// ================= MOVIMENTO =================
+
+function teleportTo(pos) {
   try {
-    game.teleport(MAP_ID, HOME.x, HOME.y);
-    console.log(`Voltando para mesa: ${HOME.x}, ${HOME.y}`);
-  } catch (error) {
-    console.log("Erro ao voltar para mesa:", error.message);
+    game.teleport(MAP_ID, pos.x, pos.y);
+    return true;
+  } catch (e) {
+    console.log("Erro teleport:", e.message);
+    return false;
   }
+}
+
+function goToSeat() {
+  teleportTo(SEAT);
+  console.log("Sentando na cadeira:", SEAT);
 }
 
 function doWorkingMovement() {
   const next = WORK_ROUTE[routeIndex];
 
-  try {
-    game.teleport(MAP_ID, next.x, next.y);
-    console.log(`Movendo para: ${next.x}, ${next.y}`);
+  if (teleportTo(next)) {
+    console.log("Movendo:", next);
     routeIndex = (routeIndex + 1) % WORK_ROUTE.length;
-  } catch (error) {
-    console.log("Erro ao mover:", error.message);
   }
 }
+
+// ================= ESTADO =================
+
+function handleState(status, detail) {
+  const changed = status !== currentStatus || detail !== currentDetail;
+
+  if (changed) {
+    currentStatus = status;
+    currentDetail = detail;
+  }
+
+  setBotVisual(status, detail);
+
+  if (status === "working" || status === "sending") {
+    doWorkingMovement();
+    return;
+  }
+
+  // idle ou erro → senta
+  goToSeat();
+}
+
+function startMonitoring() {
+  if (monitorInterval) return;
+
+  monitorInterval = setInterval(() => {
+    const state = readState();
+    const status = state.status || "idle";
+    const detail = state.detail || "";
+
+    console.log("Estado:", status, "-", detail);
+    handleState(status, detail);
+  }, 1500);
+}
+
+// ================= CONEXÃO =================
 
 game.subscribeToConnection((connected) => {
   console.log("Conectado:", connected);
 
-  if (connected && !npcEntered) {
-    npcEntered = true;
+  if (!connected || npcEntered) return;
+  npcEntered = true;
 
-    console.log("Entrando como NPC...");
-    game.enter({
-      isNpc: true,
-      name: BOT_NAME,
-      map: MAP_ID,
-      x: HOME.x,
-      y: HOME.y,
-    });
+  console.log("Entrando como NPC...");
 
-    setTimeout(() => {
-      console.log("Monitorando estado do backend...");
+  game.enter({
+    isNpc: true,
+    name: BOT_NAME,
+    map: MAP_ID,
+    x: SEAT.x,
+    y: SEAT.y,
+  });
 
-      setInterval(() => {
-        const state = readState();
-        const status = state.status || "idle";
-        const detail = state.detail || "";
-
-        console.log("Estado atual:", status, "-", detail);
-
-        // se mudou de estado, atualiza visual
-        if (status !== currentStatus) {
-          currentStatus = status;
-          setBotVisual(status, detail);
-
-          if (status === "idle") {
-            goHome();
-          }
-
-          if (status === "error") {
-            goHome();
-          }
-        } else {
-          // mantém o texto atualizado mesmo sem mudar status
-          setBotVisual(status, detail);
-        }
-
-        // movimento só quando estiver trabalhando/enviando
-        if (status === "working" || status === "sending") {
-          doWorkingMovement();
-        }
-      }, 1500);
-    }, 3000);
-  }
+  setTimeout(() => {
+    setBotVisual("idle", "Aguardando");
+    goToSeat(); // já começa sentada
+    startMonitoring();
+  }, 3000);
 });
 
 game.connect();
